@@ -1,11 +1,14 @@
-"""Independent sharpness metrics for a fused image, without dataset traversal."""
+"""No-reference sharpness metrics for a fused image.
+
+Tenengrad and average gradient (AG), computed on the normalized grayscale image.
+"""
 
 import cv2
 import numpy as np
 
 
 def _prepare(image, roi=None):
-    """Normalize by dtype range and exclude the derivative kernel's outer border."""
+    """Return the [0, 1] grayscale image and the ROI slices without the 1-px image border."""
     if not isinstance(image, np.ndarray) or image.size == 0:
         raise ValueError("A nonempty image array is required.")
     if image.ndim != 2 and not (image.ndim == 3 and image.shape[2] == 3):
@@ -39,7 +42,7 @@ def _prepare(image, roi=None):
 
 
 def tenengrad(image, *, roi=None):
-    """Return mean squared Sobel gradient magnitude, without thresholding."""
+    """Return the mean squared Sobel gradient magnitude over the ROI."""
     gray, region = _prepare(image, roi)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3,
                    borderType=cv2.BORDER_REFLECT_101)
@@ -49,26 +52,16 @@ def tenengrad(image, *, roi=None):
 
 
 def average_gradient(image, *, roi=None):
-    """Return the average gradient (AG) of Kumar, SIViP 7:1125-1143 (2013), Sec. 3.3.
-
-    AG = sum_ij sqrt((f(i,j) - f(i+1,j))^2 + (f(i,j) - f(i,j+1))^2) / mn, with
-    forward differences and no division by 2 inside the root, as in the paper.
-    The paper uses 8-bit gray values; here f is the normalized [0, 1] grayscale
-    image, so values are the paper's scale divided by 255. The paper does not
-    state how the last row and column are handled; the mean is taken over the
-    same region as Tenengrad, which excludes the outer border, so every
-    evaluated pixel has both forward neighbours.
-    """
+    """Return the average gradient: mean magnitude of forward differences over the ROI."""
     gray, region = _prepare(image, roi)
-    # Index [i, j] of both difference arrays refers to pixel (i, j) of the image.
+    # Index [i, j] is pixel (i, j); the region excludes the last row and column.
     down = gray[:-1, :-1] - gray[1:, :-1]
     right = gray[:-1, :-1] - gray[:-1, 1:]
     magnitude = np.sqrt(down ** 2 + right ** 2)
-    # The region ends at height - 1 and width - 1, so it fits the smaller arrays.
     return float(np.mean(magnitude[region], dtype=np.float64))
 
 
 def evaluate(image, *, roi=None):
-    """Return separate sharpness scores; do not combine them or evaluate input sequences."""
+    """Return Tenengrad and AG scores of an image as a dict."""
     return {"tenengrad": tenengrad(image, roi=roi),
             "average_gradient": average_gradient(image, roi=roi)}

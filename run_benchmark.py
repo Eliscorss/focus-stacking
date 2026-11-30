@@ -1,4 +1,8 @@
-"""Single entry point for SG3 registration, fusion, evaluation, and reporting."""
+"""SG3 focus stacking benchmark entry point.
+
+Registers each view once, runs the selected methods on the same inputs, and saves
+fused images, metrics, run details and a comparison chart under results/.
+"""
 
 import argparse
 import csv
@@ -48,7 +52,7 @@ def natural_key(path):
 
 
 def resolve_input(value):
-    """Accept a tool or one numbered view directly inside the raw-data root."""
+    """Return (tool, view directories) for a data/raw/<tool> or data/raw/<tool>/view<N> path."""
     path = Path(value).expanduser()
     if not path.is_absolute():
         path = PROJECT_ROOT / path
@@ -72,7 +76,7 @@ def resolve_input(value):
 
 
 def find_image_files(directory):
-    """List candidate frames in natural order before decoding any image."""
+    """Return the supported image files of a directory in natural order."""
     if not directory.is_dir():
         raise ValueError(f"View directory does not exist: {directory}")
     return sorted((path for path in directory.iterdir()
@@ -81,7 +85,7 @@ def find_image_files(directory):
 
 
 def load_images(directory, *, files=None):
-    """Read one sequence, optionally reusing the file list recorded by the benchmark."""
+    """Read one view's images; return (images, files)."""
     if files is None:
         files = find_image_files(directory)
     if any(path.is_dir() for path in directory.iterdir()):
@@ -107,13 +111,13 @@ def load_images(directory, *, files=None):
 
 
 def to_gray_images(images):
-    """Create shared float32 grayscale copies normalized by the fixed dtype range."""
+    """Return float32 [0, 1] grayscale copies of BGR images."""
     return [cv2.cvtColor(image.astype(np.float32) / float(np.iinfo(image.dtype).max),
                          cv2.COLOR_BGR2GRAY) for image in images]
 
 
 def _registration_gray(image, max_size):
-    """Use a smaller uint8 copy for feature estimation, retaining full output resolution."""
+    """Return a downscaled uint8 grayscale copy for feature matching."""
     height, width = image.shape[:2]
     ratio = min(1.0, max_size / max(height, width))
     if ratio < 1:
@@ -177,7 +181,7 @@ def _match_transform(source_features, target_features, resize_scale):
 
 
 def align_images(images, *, max_size=1600):
-    """Align to the middle frame, with a checked adjacent-frame fallback."""
+    """Align frames to the middle frame and crop to their common area; return (aligned, info)."""
     if not images:
         raise ValueError("Registration requires at least one image.")
     height, width = images[0].shape[:2]
@@ -271,13 +275,12 @@ def save_roi_preview(path, image, roi):
 
 
 def save_chart(path, rows, title):
-    """Plot each metric in its own panel and annotate unavailable methods without zero bars."""
+    """Save a bar chart with one panel per metric; failed methods are labeled, not plotted."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    # Widen the figure and tilt labels when sweeps add many long row names. Panels are
-    # stacked because the metrics have unrelated scales.
+    # Tilt labels when sweeps add many long row names.
     tilted = len(rows) > 3
     figure, axes = plt.subplots(len(CHART_METRICS), 1, sharex=True,
                                 figsize=(max(6, 1.8 * len(rows)), 10 if tilted else 9.5),
@@ -314,13 +317,13 @@ def save_chart(path, rows, title):
         plt.close(figure)
 
 
-# energy_weights is a matrix, so it sweeps by window size within one fixed weight shape.
+# energy_weights is a matrix, so its sweeps map a window size to weights.
 ENERGY_SWEEPS = {"energy_size": laplacian_pyramid.binomial_weights,
                  "energy_box": laplacian_pyramid.box_weights}
 
 
 def sweep_overrides(name, value):
-    """Map one sweep value to the keyword it overrides; energy names exist only for the pyramid."""
+    """Return the stack() overrides for one sweep value."""
     if name in ENERGY_SWEEPS:
         return {"energy_weights": ENERGY_SWEEPS[name](value)}
     return {name: value}
@@ -354,7 +357,10 @@ def expand_runs(selected, sweep):
 
 
 def run_view(tool, directory, selected, args):
-    """Prepare a view once and reuse read-only arrays across all selected methods."""
+    """Register one view, run the selected methods, and write its results.
+
+    Return (any method succeeded, any step failed).
+    """
     sweep = args.sweep
     # Sweeps get their own folder so the regular benchmark results stay untouched.
     output = RESULTS_DIR / tool / directory.name
@@ -367,12 +373,12 @@ def run_view(tool, directory, selected, args):
         raise ValueError("Output must stay within results and outside raw data.")
     output.mkdir(parents=True, exist_ok=True)
     if sweep:
-        # Images from an earlier sweep of the same parameter may use other values.
+        # Remove images from an earlier sweep of this parameter.
         for stale in output.glob(f"{sweep[0]}_{sweep[1]}*.png"):
             if not stale.resolve().is_relative_to(RESULTS_DIR.resolve()):
                 raise ValueError("Existing result image resolves outside results.")
             stale.unlink()
-    # Shared settings first; each method's effective parameters are added per method.
+    # Effective parameters for run_info.json; method entries are added below.
     parameters = {"registration_max_size": args.registration_max_size,
                   "roi_xywh_in_cropped_image": args.roi,
                   "gradient_overshoot": artifacts.resolve_parameters()}
@@ -416,7 +422,7 @@ def run_view(tool, directory, selected, args):
     info["preparation_seconds"] = perf_counter() - start
     info["preparation_error"] = preparation_error
 
-    # Remove any earlier preview first, so a run without --roi never shows an old box.
+    # Remove an earlier preview so a run without --roi leaves none.
     preview_path = output / "roi_preview.png"
     if preview_path.exists():
         if not preview_path.resolve().is_relative_to(RESULTS_DIR.resolve()):
@@ -424,8 +430,7 @@ def run_view(tool, directory, selected, args):
         preview_path.unlink()
     info["roi_preview"] = None
     if args.roi and preparation_error is None:
-        # The reference frame has the identity transform, so adding the crop offset
-        # maps cropped-output coordinates exactly onto this raw frame.
+        # The reference frame is unwarped, so only the crop offset is added.
         crop_x, crop_y = info["registration"]["crop_xywh"][:2]
         x, y, w, h = args.roi
         raw_roi = [x + crop_x, y + crop_y, w, h]
@@ -445,7 +450,7 @@ def run_view(tool, directory, selected, args):
         row = dict.fromkeys(CSV_FIELDS, "")
         row.update(tool=tool, view=directory.name, method=name, image_count=image_count)
         image_path = output / f"{name}.png"
-        # Remove only this selected method's old generated image to prevent stale results.
+        # Remove stale output from an earlier run.
         if image_path.exists():
             if not image_path.resolve().is_relative_to(RESULTS_DIR.resolve()):
                 raise ValueError("Existing result image resolves outside results.")
@@ -457,9 +462,7 @@ def run_view(tool, directory, selected, args):
         else:
             stage = "parameters"
             try:
-                # Each method receives only its own parameters. The pyramid and guided
-                # filter use their file defaults, and a sweep value overrides only the
-                # swept parameter.
+                # Each method gets only its own parameters.
                 options = {"gray_images": grays, **overrides}
                 if method == "laplacian":
                     options.update(parameters["laplacian"])
@@ -483,8 +486,6 @@ def run_view(tool, directory, selected, args):
                 if not isinstance(fused, np.ndarray) or fused.shape != aligned[0].shape or fused.dtype != aligned[0].dtype:
                     raise ValueError("Fusion must return an image with the input shape and dtype.")
                 stage = "evaluation"
-                # Both metric files share the ROI; overshoot compares against the
-                # same aligned grayscale copies every method received.
                 scores = {**sharpness.evaluate(fused, roi=args.roi),
                           **artifacts.evaluate(fused, grays, roi=args.roi)}
                 if not all(np.isfinite(value) for value in scores.values()):
@@ -509,7 +510,7 @@ def run_view(tool, directory, selected, args):
         writer.writeheader()
         writer.writerows(rows)
     temporary.replace(output / "benchmark.csv")
-    # Keep reproducibility details out of the requested compact CSV.
+    # Full run details go to run_info.json; the CSV stays compact.
     temporary = output / "run_info.json.tmp"
     temporary.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
     temporary.replace(output / "run_info.json")
@@ -546,14 +547,17 @@ def parse_sweep(parser, option, method, values, selected):
 
 
 def main(argv=None):
-    """Run tools or views; return a nonzero exit code for actual failures."""
+    """Parse arguments, run all requested views, and return the process exit code."""
     parser = argparse.ArgumentParser(description="SG3 focus stacking benchmark")
     parser.add_argument("--input", required=True, nargs="+",
                         help="One or more data/raw/<tool> or data/raw/<tool>/view<N> paths")
     parser.add_argument("--method", choices=["all", *METHODS], default="all")
-    parser.add_argument("--window-size", type=int, default=21,
+    # Baseline defaults come from methods/laplacian.py.
+    parser.add_argument("--window-size", type=int,
+                        default=laplacian.DEFAULT_PARAMETERS["window_size"],
                         help="Laplacian baseline only: odd local focus window size")
-    parser.add_argument("--smooth-size", type=int, default=5,
+    parser.add_argument("--smooth-size", type=int,
+                        default=laplacian.DEFAULT_PARAMETERS["smooth_size"],
                         help="Laplacian baseline only: odd majority window; 1 disables smoothing")
     parser.add_argument("--registration-max-size", type=int, default=1600,
                         help="Maximum feature-estimation dimension; output stays full resolution")
@@ -592,8 +596,7 @@ def main(argv=None):
                                  args.guided_sweep, selected)
     args.ifcnn_model = None
     if "ifcnn" in selected:
-        # Load, verify and warm up once, outside every fusion timing. A failure is
-        # recorded per view as an ifcnn failure; the other methods still run.
+        # Load once outside fusion timing; on failure only the ifcnn rows fail.
         try:
             from methods import ifcnn
 

@@ -1,15 +1,7 @@
-"""Laplacian pyramid multi-focus fusion after Wang and Chang (2011).
+"""Laplacian pyramid multi-focus fusion.
 
-Reference: W. Wang, F. Chang, "A Multi-focus Image Fusion Method Based on
-Laplacian Pyramid", Journal of Computers 6(12):2559-2566, 2011,
-doi:10.4304/jcp.6.12.2559-2566.
-
-Paper rules: 5x5 binomial Reduce/Expand (Eqs. 1-9), maximum weighted region
-energy on detail levels (Eqs. 13-14), and the deviation-and-entropy rule on the
-top level (Eqs. 10-12).
-Engineering adaptations: decisions use the shared grayscale copies and are
-applied to all BGR channels; the two-image rules are extended to N frames by
-argmax with ties kept by the earlier frame; levels are capped by image size.
+Detail levels take the coefficient with the highest local energy; the top level
+averages the frames with the highest local deviation and entropy.
 """
 
 import math
@@ -18,46 +10,28 @@ import cv2
 import numpy as np
 
 
-# Adjustable defaults. stack() keyword overrides take precedence over these
-# values; run_benchmark.py keeps no separate copy.
+# Adjustable defaults; stack() keyword arguments override them.
 DEFAULT_PARAMETERS = {
-    # Requested number of Reduce steps N; the pyramid has N detail levels plus
-    # one top level. Paper: unspecified (Fig. 2 illustrates three levels on
-    # 256x256 images). Integer >= 0; capped so the top level keeps at least
-    # min_top_size pixels per side. More levels handle wider defocus blur, but
-    # top-level averaging then covers larger image areas.
+    # Requested number of pyramid reductions, >= 0; capped so the top level keeps
+    # min_top_size px per side. More: handles wider blur, coarser top level.
     "levels": 5,
-    # Smallest allowed top-level side in pixels. Engineering guard, integer
-    # >= 1 and at least as large as both windows below. Larger values reduce
-    # the effective number of levels on small inputs.
+    # Smallest allowed top-level side, px, >= 1 and >= both windows below; a safety limit.
+    # Larger: fewer effective levels on small images.
     "min_top_size": 8,
-    # Weight matrix omega for region energy on detail levels (Eq. 13), applied
-    # to squared grayscale coefficients and normalized to sum 1 before use.
-    # Paper: unspecified; Fig. 3 shows a 3x3 region. 5x5 binomial chosen from
-    # the energy_size 1/3/5/7 sweep on Kro_DEMO_10 view1-7. Its normalized
-    # values happen to equal the 2-D generating kernel, but the paper does not
-    # prescribe that for omega. Odd square, finite, non-negative,
-    # positive sum. Larger windows give steadier decisions and less background
-    # noise but wider transition bands and halos; smaller ones follow noise more.
-    # binomial_weights(n) and box_weights(n) below build n x n matrices.
+    # Weights for detail-level region energy: odd square, non-negative, normalized
+    # before use (see binomial_weights/box_weights).
+    # Larger: steadier decisions but wider halos; smaller: follows noise more.
     "energy_weights": ((1, 4, 6, 4, 1), (4, 16, 24, 16, 4), (6, 24, 36, 24, 6),
                        (4, 16, 24, 16, 4), (1, 4, 6, 4, 1)),
-    # Odd square window J x K, in top-level pixels, for local deviation and
-    # entropy (Eqs. 10-11). Paper: unspecified; a top_window 3/5/7 sweep on
-    # Kro_DEMO_10 showed almost no change in scores or images, so 3 is kept.
-    # A 3x3 window holds only nine
-    # samples, so entropy often ties and the rule falls back to averaging;
-    # larger windows give steadier statistics with coarser decisions.
+    # Window for top-level local deviation and entropy, top-level px, odd >= 1.
+    # Larger: steadier statistics but coarser decisions.
     "top_window": 3,
-    # Number of gray levels L for local entropy on the [0, 1] grayscale top
-    # level (Eq. 11). Integer >= 2; 256 matches 8-bit gray levels. A 16/64/256
-    # sweep on Kro_DEMO_10 showed almost no difference, so 256 is kept. Fewer levels
-    # ignore small brightness differences and produce more ties.
+    # Gray levels for top-level local entropy, >= 2; 256 matches 8-bit gray.
+    # Fewer: ignores small brightness differences, more ties.
     "entropy_bins": 256,
 }
 
-# Scores are rounded so floating-point noise cannot break exact ties, for
-# example between flat regions. This is a numerical rule, not a tuning value.
+# Round scores so floating-point noise cannot break exact ties (e.g. flat regions).
 _SCORE_DECIMALS = 12
 
 
@@ -68,20 +42,20 @@ def _odd_window(name, value):
 
 
 def binomial_weights(size):
-    """Odd size x size binomial matrix; size 5 gives the default [1 4 6 4 1] outer product."""
+    """Return an odd size x size binomial weight matrix."""
     _odd_window("Energy window size", size)
     row = [math.comb(size - 1, k) for k in range(size)]
     return tuple(tuple(a * b for b in row) for a in row)
 
 
 def box_weights(size):
-    """Odd size x size matrix of ones, i.e. an unweighted region sum."""
+    """Return an odd size x size matrix of ones."""
     _odd_window("Energy window size", size)
     return ((1,) * size,) * size
 
 
 def resolve_parameters(shape, **overrides):
-    """Merge overrides, validate them, and cap levels for this image size."""
+    """Return the validated effective parameters, with levels capped for this image shape."""
     unknown = sorted(set(overrides) - set(DEFAULT_PARAMETERS))
     if unknown:
         raise TypeError(f"Unknown Laplacian pyramid parameters: {', '.join(unknown)}")
@@ -119,7 +93,7 @@ def resolve_parameters(shape, **overrides):
 
 
 def build_pyramid(image, levels):
-    """Return float32 [LP0, ..., LPN]; LPN is the Gaussian top level (Eq. 7)."""
+    """Return float32 pyramid levels: detail levels first, Gaussian top level last."""
     current = image.astype(np.float32)
     pyramid = []
     for _ in range(levels):
@@ -133,7 +107,7 @@ def build_pyramid(image, levels):
 
 
 def reconstruct(pyramid):
-    """Invert build_pyramid by repeated Expand and addition (Eqs. 8-9)."""
+    """Return the image rebuilt from a pyramid made by build_pyramid."""
     current = pyramid[-1]
     for level in reversed(pyramid[:-1]):
         current = level + cv2.pyrUp(current, dstsize=(level.shape[1], level.shape[0]))
@@ -141,14 +115,14 @@ def reconstruct(pyramid):
 
 
 def region_energy(level, weights):
-    """Weighted local sum of squared coefficients (Eq. 13); weights sum to 1."""
+    """Return the weighted local sum of squared coefficients."""
     energy = cv2.filter2D(np.square(level, dtype=np.float64), cv2.CV_64F, weights,
                           borderType=cv2.BORDER_REFLECT_101)
     return np.round(energy, _SCORE_DECIMALS)
 
 
 def local_deviation(top, window):
-    """Local gray-level variance over a window (Eq. 10)."""
+    """Return the local gray-level variance over a window."""
     values = top.astype(np.float64)
     mean = cv2.boxFilter(values, -1, (window, window), normalize=True,
                          borderType=cv2.BORDER_REFLECT_101)
@@ -158,7 +132,7 @@ def local_deviation(top, window):
 
 
 def local_entropy(top, window, bins):
-    """Local gray-level entropy in bits over a window (Eq. 11)."""
+    """Return the local gray-level entropy in bits over a window."""
     levels = np.clip(np.floor(top.astype(np.float64) * bins), 0, bins - 1).astype(np.int32)
     entropy = np.zeros(top.shape, dtype=np.float64)
     for value in np.unique(levels):
@@ -170,7 +144,7 @@ def local_entropy(top, window, bins):
 
 
 def stack(images, *, gray_images=None, **overrides):
-    """Fuse aligned uint8/uint16 BGR images without modifying their arrays."""
+    """Fuse aligned uint8/uint16 BGR images into one image of the same shape and dtype."""
     if len(images) == 0:
         raise ValueError("At least one color image is required.")
     first = images[0]
@@ -208,7 +182,7 @@ def stack(images, *, gray_images=None, **overrides):
             if index == 0:
                 best_energy[level], fused[level] = energy, color_pyramid[level]
                 continue
-            # Strict comparison keeps the earlier frame on ties, as Eq. 14 keeps A.
+            # Strict comparison keeps the earlier frame on ties.
             replace = energy > best_energy[level]
             best_energy[level][replace] = energy[replace]
             fused[level][replace] = color_pyramid[level][replace]
@@ -228,8 +202,7 @@ def stack(images, *, gray_images=None, **overrides):
             entropy_top[replace] = top[replace]
         del gray_pyramid, color_pyramid
 
-    # Eq. 12 for N frames: when one frame leads both D and E this equals that
-    # frame, otherwise it averages the deviation and entropy winners.
+    # Top level: average of the deviation and entropy winners.
     fused[levels] = (deviation_top + entropy_top) / 2
     result = reconstruct(fused)
     return np.rint(np.clip(result, 0, pixel_max)).astype(first.dtype)

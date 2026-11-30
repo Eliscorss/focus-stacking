@@ -1,21 +1,7 @@
-"""GFDF guided-filter multi-focus fusion after Qiu et al. (2019).
+"""GFDF guided-filter multi-focus fusion.
 
-Reference: X. Qiu, M. Li, L. Zhang, X. Yuan, "Guided filter-based multi-focus
-image fusion through focus region detection", Signal Processing: Image
-Communication 72:35-46, 2019, doi:10.1016/j.image.2018.12.004. Checked against
-the authors' MATLAB code, bitname/Multi-focus-image-fusion-GFDF@40c2f25
-(main.m, guidedfilter_LKH.m); for two images paper and code agree.
-
-Paper rules: rough focus map |gray - mean_w(gray)| (Eqs. 1-4), guided-filter
-refinement (Eqs. 5-6), initial decision map (Eq. 7), small-region removal
-(Sec. 2.3), initial fused image (Eq. 8), guided-filter final decision map
-(Eq. 9), and weighted fusion (Eq. 10).
-Engineering adaptations: N frames use one joint per-pixel argmax instead of
-the paper's pairwise cascade (Sec. 3.4.5), with ties kept by the earlier frame;
-small regions join the most frequent label on their outer ring; one weight map
-per selected frame is clipped at 0 and renormalized; the two guided-filter
-stages have separate parameters; decisions use the shared grayscale copies and
-weights are applied to all BGR channels.
+A guided-filter-refined focus map selects one frame per pixel, and guided-filter
+weight maps blend the frames across focus boundaries.
 """
 
 import math
@@ -24,45 +10,30 @@ import cv2
 import numpy as np
 
 
-# Adjustable defaults. stack() keyword overrides take precedence over these
-# values; run_benchmark.py keeps no separate copy.
+# Adjustable defaults; stack() keyword arguments override them.
+# Initial values follow the GFDF paper.
 DEFAULT_PARAMETERS = {
-    # Side w of the square mean filter for the rough focus map (Eqs. 1-4), in
-    # pixels, with replicated borders. Paper Sec. 3.3 and code: w=7; the paper
-    # reports good results for 5-15. Positive odd integer. Larger windows
-    # respond to coarser structure and give wider focus bands; smaller ones
-    # follow fine texture and noise.
+    # Mean-filter window for the rough focus map, px, odd >= 1 (5-15 works).
+    # Larger: coarser structure; smaller: follows texture and noise.
     "mean_window": 7,
-    # Guided-filter radius r for refining the focus map (Eqs. 5-6); the window
-    # is (2r+1) x (2r+1) pixels. Paper and code: r=5; the paper sees artifacts
-    # above 15. Integer >= 1. Larger radii smooth the focus map over wider
-    # areas; smaller ones keep it closer to the rough map.
+    # Guided-filter radius r for refining the focus map, px (window 2r+1), >= 1.
+    # Larger: smoother focus map; smaller: closer to the rough map.
     "focus_radius": 5,
-    # Guided-filter regularization eps for the focus map, in variance units of
-    # the [0, 1] grayscale (a variance cannot exceed 0.25). Paper and code:
-    # eps=0.3; the paper finds it has little effect. Float > 0. Larger values
-    # make the filter act more like a plain box mean; smaller ones follow the
-    # guide's edges more closely.
+    # Guided-filter eps for the focus map, variance of [0, 1] gray, > 0.
+    # Larger: closer to a box mean; smaller: follows edges more closely.
     "focus_eps": 0.3,
-    # Small-region threshold R as a fraction of H*W (Sec. 2.3); 8-connected
-    # regions with fewer than ceil(R*H*W) pixels are relabeled. Paper and code:
-    # R=0.01. 0 <= R < 1; 0 disables removal. Larger values remove more
-    # isolated decisions but may also erase narrow in-focus bands; smaller ones
-    # keep more noise-driven islands.
+    # Regions below this fraction of the image area are relabeled, 0 <= R < 1; 0 disables.
+    # Larger: fewer noisy islands but may erase narrow in-focus bands.
     "small_region_ratio": 0.01,
-    # Guided-filter radius r for the final weight maps (Eq. 9), same meaning
-    # and range as focus_radius. The code shares r=5 between both stages.
-    # Larger radii widen the blending band at focus boundaries; smaller ones
-    # give harder transitions closer to the decision map.
+    # Guided-filter radius for the final weight maps, px, >= 1.
+    # Larger: wider blending at focus boundaries; smaller: harder transitions.
     "weight_radius": 5,
-    # Guided-filter eps for the final weight maps, same scale and range as
-    # focus_eps. The code shares eps=0.3 between both stages. Smaller values
-    # let the transitions follow edges of the initial fused image more closely.
+    # Guided-filter eps for the final weight maps, same scale as focus_eps, > 0.
+    # Larger: smoother weights; smaller: follows edges of the fused guide.
     "weight_eps": 0.3,
 }
 
-# Scores are rounded so floating-point noise cannot break exact ties, for
-# example between flat regions. This is a numerical rule, not a tuning value.
+# Round scores so floating-point noise cannot break exact ties (e.g. flat regions).
 _SCORE_DECIMALS = 12
 
 
@@ -80,7 +51,7 @@ def _positive_float(name, value):
 
 
 def resolve_parameters(shape, **overrides):
-    """Merge overrides, validate them, and add the area threshold for this image size."""
+    """Return the validated effective parameters for an image of the given shape."""
     unknown = sorted(set(overrides) - set(DEFAULT_PARAMETERS))
     if unknown:
         raise TypeError(f"Unknown guided filter parameters: {', '.join(unknown)}")
@@ -102,19 +73,15 @@ def resolve_parameters(shape, **overrides):
             "small_region_ratio": float(ratio),
             "weight_radius": _positive_int("weight_radius", values["weight_radius"]),
             "weight_eps": _positive_float("weight_eps", values["weight_eps"]),
-            # Same rounding as the code's ceil(R*H*W).
             "min_area_pixels": math.ceil(ratio * height * width)}
 
 
 def guided_filter(guide, src, radius, eps):
-    """Gray guided filter of He et al., as guidedfilter_LKH (Eqs. 5-6, 9).
-
-    Box means divide by the number of pixels inside the image, so borders need
-    no padding values.
-    """
+    """Return src filtered by the guided filter with a grayscale guide, as float64."""
     guide = np.asarray(guide, dtype=np.float64)
     src = np.asarray(src, dtype=np.float64)
     size = (2 * radius + 1, 2 * radius + 1)
+    # Divide box sums by in-image pixel counts, so borders need no padding.
     counts = cv2.boxFilter(np.ones(guide.shape), -1, size, normalize=False,
                            borderType=cv2.BORDER_CONSTANT)
 
@@ -130,7 +97,7 @@ def guided_filter(guide, src, radius, eps):
 
 
 def focus_map(gray, parameters):
-    """Rough focus map refined by the guided filter (Eqs. 1-6), rounded for ties."""
+    """Return the guided-filter-refined focus score of a grayscale image."""
     gray = gray.astype(np.float64)
     window = parameters["mean_window"]
     rough = np.abs(gray - cv2.blur(gray, (window, window), borderType=cv2.BORDER_REPLICATE))
@@ -139,13 +106,7 @@ def focus_map(gray, parameters):
 
 
 def remove_small_regions(labels, count, min_area):
-    """Relabel 8-connected regions below min_area; returns a new label map.
-
-    Labels are handled in frame order 0..count-1 on the updated map. A small
-    region takes the most frequent label on its outer 8-neighbor ring, the
-    smaller label on ties. For two labels this equals the code's bwareaopen on
-    the decision map followed by bwareaopen on its complement.
-    """
+    """Return a copy of labels where regions below min_area take the most common neighbor label."""
     labels = labels.copy()
     if min_area <= 1:
         return labels
@@ -171,7 +132,7 @@ def remove_small_regions(labels, count, min_area):
 
 
 def stack(images, *, gray_images=None, **overrides):
-    """Fuse aligned uint8/uint16 BGR images without modifying their arrays."""
+    """Fuse aligned uint8/uint16 BGR images into one image of the same shape and dtype."""
     if len(images) == 0:
         raise ValueError("At least one color image is required.")
     first = images[0]
@@ -195,7 +156,7 @@ def stack(images, *, gray_images=None, **overrides):
             raise ValueError("Grayscale copies must be finite float32 arrays in [0, 1].")
         return gray
 
-    # Pass 1 keeps only the running best score and its frame (Eq. 7 for N frames).
+    # Label each pixel with the frame of highest focus score.
     best_score, labels = None, np.zeros(first.shape[:2], dtype=np.int32)
     for index in range(len(images)):
         score = focus_map(gray_of(index), parameters)
@@ -209,15 +170,14 @@ def stack(images, *, gray_images=None, **overrides):
     del best_score
     labels = remove_small_regions(labels, len(images), parameters["min_area_pixels"])
 
-    # Eq. 8 for N frames: each pixel takes the gray value of its selected frame.
+    # Initial fused grayscale image, used as the guide for the weight maps.
     present = np.flatnonzero(np.bincount(labels.ravel(), minlength=len(images)))
     fused_gray = np.zeros(first.shape[:2], dtype=np.float64)
     for index in present:
         selected = labels == index
         fused_gray[selected] = gray_of(index)[selected]
 
-    # Pass 2 (Eqs. 9-10): one guided-filtered weight map per selected frame.
-    # Frames absent from the label map have exactly zero weight and are skipped.
+    # Blend with one guided-filtered weight map per frame present in the labels.
     numerator = np.zeros(first.shape, dtype=np.float64)
     denominator = np.zeros(first.shape[:2], dtype=np.float64)
     for index in present:

@@ -1,11 +1,27 @@
-"""Local Laplacian focus selection with label smoothing and color reconstruction."""
+"""Baseline focus stacking by local Laplacian sharpness.
+
+Each pixel is copied from the frame with the highest local mean |Laplacian|,
+after one majority-vote smoothing pass over the source map.
+"""
 
 import cv2
 import numpy as np
 
 
-def smooth_source_map(source_map, image_count, size=5):
-    """Apply one majority-vote pass; keep the original label when votes tie."""
+# Adjustable defaults; stack() keyword arguments and the CLI override them.
+# Initial values are engineering choices.
+DEFAULT_PARAMETERS = {
+    # Side of the window averaging |Laplacian| into a focus score, px, odd >= 1.
+    # Larger: steadier scores but coarser focus boundaries.
+    "window_size": 21,
+    # Side of the majority-vote window for the source map, px, odd >= 1; 1 disables.
+    # Larger: removes more isolated labels, may erase thin bands.
+    "smooth_size": 5,
+}
+
+
+def smooth_source_map(source_map, image_count, size):
+    """Return the source map after one majority vote; ties keep the original label."""
     if size == 1:
         return source_map.copy()
     result = np.zeros_like(source_map)
@@ -23,8 +39,12 @@ def smooth_source_map(source_map, image_count, size=5):
     return result
 
 
-def stack(images, *, gray_images=None, window_size=21, smooth_size=5):
-    """Fuse aligned uint8/uint16 BGR images without modifying their arrays."""
+def stack(images, *, gray_images=None, window_size=None, smooth_size=None):
+    """Fuse aligned uint8/uint16 BGR images into one image of the same shape and dtype."""
+    if window_size is None:
+        window_size = DEFAULT_PARAMETERS["window_size"]
+    if smooth_size is None:
+        smooth_size = DEFAULT_PARAMETERS["smooth_size"]
     for name, size in (("window_size", window_size), ("smooth_size", smooth_size)):
         if not isinstance(size, int) or size < 1 or size % 2 == 0:
             raise ValueError(f"{name} must be a positive odd integer.")

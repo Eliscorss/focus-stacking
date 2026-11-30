@@ -1,34 +1,7 @@
-"""IFCNN-MAX multi-focus fusion after Zhang et al. (2020).
+"""IFCNN-MAX multi-focus fusion with the authors' pretrained weights.
 
-Reference: Y. Zhang, Y. Liu, P. Sun, H. Yan, X. Zhao, L. Zhang, "IFCNN: A
-general image fusion framework based on convolutional neural network",
-Information Fusion 54:99-118, 2020, doi:10.1016/j.inffus.2019.07.011, checked
-against Sec. 2.2, Eq. 1 and Fig. 1, and against the authors' PyTorch code and
-README errata, uzeful/IFCNN@7dd4a2a (Code/model.py, Code/IFCNN_Main.py). The
-weights are the authors' released IFCNN-MAX.pth, used unchanged and not
-retrained.
-
-Paper rules (Sec. 2.2): CONV1 is ResNet101's first layer (64 kernels 7x7,
-ImageNet-trained, frozen) with stride 1 and padding 3; CONV2 and CONV3 have 64
-kernels 3x3, stride 1, padding 1, BN and ReLU; CONV4 has 3 kernels 1x1 with
-padding 0 and, per the authors' README errata, stride 1; no BN or activation
-after CONV1 and CONV4; no downsampling. Eq. 1 fuses the CONV2 features of all
-N >= 2 inputs element-wise, with the maximum for multi-focus images; the
-running maximum over frames used here is exactly Eq. 1 for any N.
-From the code, where the paper is silent: replicate padding, BN before ReLU,
-RGB input scaled to [0, 1] and normalized with ImageNet mean/std, output
-denormalized and clamped to [0, 1].
-Engineering adaptations: BGR input and output; scaling by the dtype range, so uint16 is accepted (untested on real
-16-bit data, the model was trained on 8-bit images); rounding to the nearest
-level instead of the authors' truncation; tiled inference with a margin equal
-to the receptive-field radius, which reproduces whole-image inference up to
-float rounding.
-Check: with the authors' truncation and their lossless IV/MD inputs, outputs
-match their published IFCNN-MAX results within one gray level (at most 0.012
-percent of pixels differ). Their Lytro JPEG results differ more (mean 0.5,
-up to 24 levels at few pixels, more in chroma than luma), presumably because
-today's JPEG decoders upsample 4:2:0 chroma differently from the authors'
-2019 software; that environment cannot be rebuilt to confirm it.
+A small CNN extracts features from each frame, fuses them by element-wise
+maximum and reconstructs the image; runs on a CUDA GPU only.
 """
 
 import hashlib
@@ -43,30 +16,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-# Adjustable defaults. stack() and load_model() keyword overrides take
-# precedence over these values; run_benchmark.py keeps no separate copy. The
-# network itself has no tunable parameters: all of its values come from the
-# weight file.
+# Adjustable defaults; stack() and load_model() keyword arguments override them.
+# The network itself has no tunable parameters.
 DEFAULT_PARAMETERS = {
-    # Weight file, relative to this methods/ directory unless absolute. It is
-    # third-party and not committed; README explains where to download it.
-    # Its SHA-256 must equal WEIGHTS_SHA256 below.
+    # Weight file, relative to methods/ unless absolute. Third-party, not committed;
+    # its SHA-256 must equal WEIGHTS_SHA256.
     "weights_path": "weights/IFCNN-MAX.pth",
-    # PyTorch CUDA device such as "cuda" or "cuda:0". The method runs on a GPU
-    # only and raises an error when CUDA is unavailable, so timings never
-    # silently come from a CPU run.
+    # PyTorch CUDA device, e.g. "cuda" or "cuda:0". There is no CPU fallback.
     "device": "cuda",
-    # Side of the square output tile in pixels, integer >= 1. Each tile is
-    # computed with RECEPTIVE_RADIUS extra real pixels per side, so the result
-    # does not depend on this value up to float rounding (cuDNN may pick other
-    # kernels per size; on Kro_DEMO_10 at most 28 of 3.9 million values moved
-    # by one level). Measured on an RTX 4060 Laptop for five 2592x1944 frames:
-    # 1024 peaks at 1.05 GiB in 0.98 s, 2048 at 3.9 GiB in 1.02 s, so larger
-    # tiles mainly cost memory.
+    # Output tile side, px, >= 1; engineering choice. Tiles overlap by RECEPTIVE_RADIUS,
+    # so the size changes GPU memory use, not the result; larger tiles use more memory.
     "tile_size": 1024,
 }
 
-# Fixed facts of the released model, not tuning values.
+# Fixed properties of the released model.
 WEIGHTS_SHA256 = "6022b44c88a2f0367ba9b08fcdf0d663745d9a966fca0ee1f41867797b6ff53f"
 WEIGHTS_URL = ("https://github.com/uzeful/IFCNN/raw/"
                "1d281720468bb0c317957b6bd26929ae45a9dfb5/Code/snapshots/IFCNN-MAX.pth")
@@ -95,8 +58,7 @@ class IFCNN(nn.Module):
 
     def __init__(self):
         super().__init__()
-        # ResNet101's first layer with stride 1 and no padding; the trained values
-        # are stored in the weight file, so ResNet101 itself is never loaded.
+        # ResNet101's first layer with stride 1; its values come from the weight file.
         self.conv1 = nn.Conv2d(3, 64, kernel_size=7, bias=False)
         self.conv2 = _ConvBlock()
         self.conv3 = _ConvBlock()
@@ -134,7 +96,7 @@ def _check_device(device):
 
 
 def resolve_parameters(shape, **overrides):
-    """Merge overrides, validate them, and add the tiling used for this image size."""
+    """Return the validated effective parameters and the tiling for this image shape."""
     unknown = sorted(set(overrides) - set(DEFAULT_PARAMETERS))
     if unknown:
         raise TypeError(f"Unknown IFCNN parameters: {', '.join(unknown)}")
@@ -156,10 +118,9 @@ def resolve_parameters(shape, **overrides):
 
 
 def load_model(weights_path=None, device=None):
-    """Load, verify and warm up the model once per process; return (model, info).
+    """Load, verify and warm up the cached model; return (model, info).
 
-    Sets PyTorch to deterministic algorithms without TF32 for the whole process.
-    Later calls with the same file and device return the cached model.
+    Also enables deterministic PyTorch without TF32 for the whole process.
     """
     weights_path = DEFAULT_PARAMETERS["weights_path"] if weights_path is None else weights_path
     device = DEFAULT_PARAMETERS["device"] if device is None else device
@@ -223,8 +184,7 @@ def _fuse_float(images, parameters):
         for y0 in range(0, height, tile):
             for x0 in range(0, width, tile):
                 y1, x1 = min(y0 + tile, height), min(x0 + tile, width)
-                # Real neighbors absorb the padding of interior tile edges; at image
-                # edges the network's own replicate padding acts as on the whole image.
+                # Extend each tile by the receptive radius so tiling does not change the result.
                 ey0, ey1 = max(y0 - margin, 0), min(y1 + margin, height)
                 ex0, ex1 = max(x0 - margin, 0), min(x1 + margin, width)
                 fused = None
@@ -232,7 +192,6 @@ def _fuse_float(images, parameters):
                     rgb = np.ascontiguousarray(image[ey0:ey1, ex0:ex1, ::-1], dtype=np.float32)
                     x = torch.from_numpy(rgb).to(device).permute(2, 0, 1).unsqueeze(0)
                     features = model.extract((x / pixel_max - mean) / std)
-                    # The maximum is order independent, so ties need no rule.
                     fused = features if fused is None else torch.maximum(fused, features, out=fused)
                     del features
                 output = (model.reconstruct(fused) * std + mean).clamp_(0, 1) * pixel_max
@@ -243,10 +202,9 @@ def _fuse_float(images, parameters):
 
 
 def stack(images, *, gray_images=None, **overrides):
-    """Fuse aligned uint8/uint16 BGR images without modifying their arrays.
+    """Fuse aligned uint8/uint16 BGR images into one image of the same shape and dtype.
 
-    gray_images is accepted for the common interface but unused: IFCNN works
-    on the color images directly.
+    gray_images is accepted for the common interface and ignored.
     """
     if len(images) == 0:
         raise ValueError("At least one color image is required.")
