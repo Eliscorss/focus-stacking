@@ -2,7 +2,7 @@
 
 This project fuses a set of images of one tool view, taken at different focal planes, into a single image with a larger depth of field, so that the curved rake face of the tool is shown completely in focus. The images are captured by an external system; this project only processes existing images.
 
-Four focus stacking methods are implemented and compared. All methods run under the same input, registration and evaluation conditions, and are compared by sharpness, fusion artifacts and runtime.
+Four focus stacking methods are implemented and compared. All methods run under the same input, registration and evaluation conditions, and are compared by sharpness, preservation of source information and runtime.
 
 ## Methods
 
@@ -21,14 +21,14 @@ The images of each view are processed in the following steps. All four methods s
 2. With the middle frame as reference, estimate the scale and translation of each frame by SIFT feature matching; if direct matching fails, align indirectly through the adjacent frame.
 3. Warp all frames to the reference frame, crop to the area valid in every frame, and create grayscale copies normalized to [0, 1].
 4. Fuse the registered images with the selected method.
-5. Compute the three evaluation metrics in the evaluation region and save the fused image and result files.
+5. Compute the five evaluation metrics in the evaluation region and save the fused image and result files.
 
 Common settings:
 
 - The geometric model is scale plus translation (focusing changes the magnification); rotation and shear are not considered.
 - Registration runs on downscaled images with a long side of at most 1600 pixels; the result is converted back to full resolution before warping and fusion.
 - All methods use the same registration result, grayscale copies and evaluation region.
-- No all-in-focus ground truth image is available, so only no-reference metrics are used.
+- No all-in-focus ground truth image is available, so no ground-truth-referenced metric is used; only sharpness metrics of the fused image itself and fusion quality metrics referenced to the source frames (see [Evaluation Metrics](#evaluation-metrics)).
 
 ## Installation
 
@@ -103,7 +103,7 @@ The results of each view are saved in `results/<tool>/<view>/`:
 | `<method>.png` | Fused result of the method (full resolution after cropping) |
 | `benchmark.csv` | One row per method: evaluation metrics, fusion time, status and error message |
 | `run_info.json` | Input file order, effective parameters of each method, registration result and software versions |
-| `metrics_comparison.png` | Bar chart of the three evaluation metrics, one panel per metric |
+| `metrics_comparison.png` | Bar chart of the five evaluation metrics, one panel per metric |
 | `roi_preview.png` | Created when `--roi` is given; marks the evaluation region with a red box on the reference frame |
 
 Evaluation metrics and timing in `benchmark.csv`:
@@ -112,8 +112,12 @@ Evaluation metrics and timing in `benchmark.csv`:
 | --- | --- | --- |
 | `tenengrad` | Tenengrad | Mean squared 3×3 Sobel gradient; strong edges weigh more. Higher is sharper |
 | `average_gradient` | Average gradient (AG) | Mean magnitude of forward differences between neighboring pixels (Kumar 2013, no division by 2 inside the root). Higher is sharper |
-| `gradient_overshoot_ratio` | Gradient overshoot ratio | Share of pixels whose fused edge strength exceeds that of every source frame (plus a tolerance), indicating seams, halos, ringing or amplified noise. Lower is better |
+| `q_abf` | Q^AB/F | How well the Sobel edge strength and orientation of the source frames survive in the fused image, weighted by source edge strength. [0, 1], higher is better |
+| `q_y` | Q_Y | Local SSIM between the fused image and the source frames: variance-weighted mean where the sources are mutually similar, maximum otherwise. [−1, 1], in practice [0, 1]; higher is better |
+| `q_ncie` | Q_NCIE | Eigenvalue entropy of the rank-based nonlinear correlation matrix of the source frames and the fused image. [0, 1], higher is better |
 | `fusion_seconds` | Fusion time | Fusion time of the method itself in seconds, excluding reading, registration, evaluation and saving; IFCNN model loading and warm-up are recorded separately in `run_info.json`. IFCNN runs on the GPU, so its time is not directly comparable with the CPU methods |
+
+
 
 ## Project Structure
 
@@ -126,8 +130,10 @@ methods/
   ifcnn.py                IFCNN-MAX (requires a CUDA GPU)
   weights/                IFCNN weights
 evaluations/
-  sharpness.py            Tenengrad, average gradient (AG)
-  artifacts.py            Gradient overshoot ratio
+  sharpness.py            Tenengrad, average gradient (AG), shared grayscale and ROI preparation
+  edge_transfer.py        Q^AB/F
+  structural_similarity.py  Q_Y
+  information.py          Q_NCIE
 data/raw/                 Raw focus sequences (read-only)
 results/                  Run results
 requirements.txt          Dependencies

@@ -15,7 +15,7 @@ from time import perf_counter
 import cv2
 import numpy as np
 
-from evaluations import artifacts, sharpness
+from evaluations import edge_transfer, information, sharpness, structural_similarity
 from methods import guided_filter, laplacian, laplacian_pyramid
 
 
@@ -36,12 +36,16 @@ METHODS = {"laplacian": laplacian.stack, "guided_filter": guided_filter.stack,
 # Placeholder methods are reported as not_implemented without being called.
 UNIMPLEMENTED = set()
 CSV_FIELDS = ("tool", "view", "method", "image_count", "tenengrad", "average_gradient",
-              "gradient_overshoot_ratio", "fusion_seconds", "status", "error")
+              "q_abf", "q_y", "q_ncie", "fusion_seconds", "status", "error")
 # (CSV key, panel title, y-axis label, bar color) for metrics_comparison.png.
 CHART_METRICS = (("tenengrad", "Tenengrad", "Score", "#3679a8"),
                  ("average_gradient", "Average gradient (AG)", "Score", "#3679a8"),
-                 ("gradient_overshoot_ratio", "Gradient overshoot ratio (lower is better)",
-                  "Ratio", "#b5543c"))
+                 ("q_abf", r"$Q^{AB/F}$ edge transfer", "Score", "#4d8a5b"),
+                 ("q_y", r"$Q_Y$ structural similarity", "Score", "#4d8a5b"),
+                 ("q_ncie", r"$Q_{NCIE}$ nonlinear correlation", "Score", "#4d8a5b"))
+# Source-referenced metrics; their effective parameters go to run_info.json.
+REFERENCE_METRICS = {"q_abf": edge_transfer, "q_y": structural_similarity,
+                     "q_ncie": information}
 
 
 def natural_key(path):
@@ -282,8 +286,9 @@ def save_chart(path, rows, title):
 
     # Tilt labels when sweeps add many long row names.
     tilted = len(rows) > 3
+    height = 1.5 + 2.7 * len(CHART_METRICS) + (0.5 if tilted else 0)
     figure, axes = plt.subplots(len(CHART_METRICS), 1, sharex=True,
-                                figsize=(max(6, 1.8 * len(rows)), 10 if tilted else 9.5),
+                                figsize=(max(6, 1.8 * len(rows)), height),
                                 layout="constrained")
     try:
         valid = [(i, row) for i, row in enumerate(rows) if row["status"] == "success"]
@@ -301,7 +306,8 @@ def save_chart(path, rows, title):
                 axis.text(0.5, 0.65, "No valid scores", transform=axis.transAxes, ha="center")
             # Leave headroom so value labels never touch the frame.
             top = max((row[key] for _, row in valid), default=0)
-            axis.set_ylim(0, top * 1.18 if top > 0 else 1)
+            bottom = min((row[key] for _, row in valid), default=0)
+            axis.set_ylim(min(bottom * 1.18, 0), top * 1.18 if top > 0 else 1)
             axis.set_title(label)
             axis.set_ylabel(unit)
             axis.grid(axis="y", alpha=0.25)
@@ -381,7 +387,8 @@ def run_view(tool, directory, selected, args):
     # Effective parameters for run_info.json; method entries are added below.
     parameters = {"registration_max_size": args.registration_max_size,
                   "roi_xywh_in_cropped_image": args.roi,
-                  "gradient_overshoot": artifacts.resolve_parameters()}
+                  **{key: module.resolve_parameters()
+                     for key, module in REFERENCE_METRICS.items()}}
     if "laplacian" in selected:
         parameters["laplacian"] = {"window_size": args.window_size,
                                    "smooth_size": args.smooth_size}
@@ -486,8 +493,9 @@ def run_view(tool, directory, selected, args):
                 if not isinstance(fused, np.ndarray) or fused.shape != aligned[0].shape or fused.dtype != aligned[0].dtype:
                     raise ValueError("Fusion must return an image with the input shape and dtype.")
                 stage = "evaluation"
-                scores = {**sharpness.evaluate(fused, roi=args.roi),
-                          **artifacts.evaluate(fused, grays, roi=args.roi)}
+                scores = sharpness.evaluate(fused, roi=args.roi)
+                for module in REFERENCE_METRICS.values():
+                    scores.update(module.evaluate(fused, grays, roi=args.roi))
                 if not all(np.isfinite(value) for value in scores.values()):
                     raise ValueError("Evaluation returned non-finite scores.")
                 stage = "save_image"

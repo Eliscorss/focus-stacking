@@ -1,6 +1,7 @@
 """No-reference sharpness metrics for a fused image.
 
 Tenengrad and average gradient (AG), computed on the normalized grayscale image.
+Also holds the grayscale and ROI preparation shared by all metrics.
 """
 
 import cv2
@@ -39,6 +40,24 @@ def _prepare(image, roi=None):
     if gray[region].size == 0:
         raise ValueError("ROI contains no pixels after excluding the image border.")
     return gray, region
+
+
+def _prepare_sources(fused, gray_images, roi=None):
+    """Return the fused grayscale image, the ROI slices and the checked source copies.
+
+    gray_images are the float32 [0, 1] grayscale copies of the aligned sources.
+    """
+    fused_gray, region = _prepare(fused, roi)
+    sources = list(gray_images)
+    if not sources:
+        raise ValueError("At least one source grayscale image is required.")
+    for gray in sources:
+        if (not isinstance(gray, np.ndarray) or gray.dtype != np.float32
+                or gray.shape != fused_gray.shape):
+            raise ValueError("Source grayscale copies must be float32 arrays matching the fused image.")
+        if not np.isfinite(gray).all() or gray.min() < 0 or gray.max() > 1:
+            raise ValueError("Source grayscale copies must be finite and in [0, 1].")
+    return fused_gray, region, sources
 
 
 def tenengrad(image, *, roi=None):
