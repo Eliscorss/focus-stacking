@@ -106,7 +106,7 @@ The results of each view are saved in `results/<tool>/<view>/`:
 | `metrics_comparison.png` | Bar chart of the five evaluation metrics, one panel per metric |
 | `roi_preview.png` | Created when `--roi` is given; marks the evaluation region with a red box on the reference frame |
 
-Evaluation metrics and timing in `benchmark.csv`:
+Evaluation metrics in `benchmark.csv`:
 
 | Column | Metric | Meaning |
 | --- | --- | --- |
